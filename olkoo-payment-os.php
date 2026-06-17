@@ -3,7 +3,7 @@
  * Plugin Name: Olkoo Payment OS
  * Plugin URI: https://okenlysolutions.com/olkoo-payment-os
  * Description: Extensible payment gateway plugin for WooCommerce supporting TaraMoney and other payment providers
- * Version: 1.2.1
+ * Version: 1.2.2
  * Author: Okenly Solutions
  * Author URI: https://okenlysolutions.com
  * License: GPL v2 or later
@@ -21,11 +21,26 @@
 defined('ABSPATH') || exit;
 
 // Define plugin constants
-define('OLKOO_PAYMENT_OS_VERSION', '1.2.1');
+define('OLKOO_PAYMENT_OS_VERSION', '1.2.2');
 define('OLKOO_PAYMENT_OS_PLUGIN_FILE', __FILE__);
 define('OLKOO_PAYMENT_OS_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('OLKOO_PAYMENT_OS_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('OLKOO_PAYMENT_OS_PLUGIN_BASENAME', plugin_basename(__FILE__));
+
+add_action('before_woocommerce_init', 'olkoo_payment_os_declare_hpos_compatibility');
+
+/**
+ * Declare compatibility with WooCommerce High-Performance Order Storage.
+ */
+function olkoo_payment_os_declare_hpos_compatibility() {
+    if (class_exists('\Automattic\WooCommerce\Utilities\FeaturesUtil')) {
+        \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility(
+            'custom_order_tables',
+            OLKOO_PAYMENT_OS_PLUGIN_FILE,
+            true
+        );
+    }
+}
 
 require_once OLKOO_PAYMENT_OS_PLUGIN_DIR . 'includes/class-olkoo-payment-updater.php';
 new Olkoo_Payment_OS_Updater();
