@@ -2,7 +2,7 @@
 
 **Extensible WooCommerce payment gateway plugin supporting TaraMoney and other payment providers**
 
-[![Version](https://img.shields.io/badge/version-1.2.2-blue.svg)](https://github.com/Okenly-Solutions/olkoo-payment-os)
+[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](https://github.com/Okenly-Solutions/olkoo-payment-os)
 [![WordPress](https://img.shields.io/badge/wordpress-5.8+-green.svg)](https://wordpress.org/)
 [![WooCommerce](https://img.shields.io/badge/woocommerce-5.0+-purple.svg)](https://woocommerce.com/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-red.svg)](LICENSE)
@@ -44,6 +44,7 @@ Olkoo Payment OS is a robust, extensible payment gateway plugin for WooCommerce 
 - **Comprehensive Logging**: Detailed logging for debugging and monitoring
 - **Developer Friendly**: Easy to extend with new payment gateways
 - **WooCommerce Native**: Follows WooCommerce payment gateway API standards
+- **PremiumPress Escort Compatible**: TaraMoney can be enabled from the PremiumPress checkout gateway settings
 
 ## Requirements
 
