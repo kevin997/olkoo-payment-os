@@ -146,7 +146,7 @@ abstract class Abstract_Olkoo_Payment_Gateway extends WC_Payment_Gateway impleme
             $raw_data = file_get_contents('php://input');
             $data = json_decode($raw_data, true);
 
-            if (json_last_error() !== JSON_ERROR_NONE) {
+            if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
                 $this->logger->error('Invalid JSON in webhook payload');
                 status_header(400);
                 exit;
@@ -156,7 +156,7 @@ abstract class Abstract_Olkoo_Payment_Gateway extends WC_Payment_Gateway impleme
             $signature = isset($_SERVER['HTTP_X_WEBHOOK_SIGNATURE']) ? $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] : '';
 
             // Validate webhook signature
-            if ($this->webhook_secret && !$this->validate_webhook_signature($data, $signature)) {
+            if ($this->requires_webhook_authentication() && !$this->validate_webhook_signature($data, $signature)) {
                 $this->logger->error('Invalid webhook signature');
                 status_header(401);
                 exit;
@@ -179,6 +179,10 @@ abstract class Abstract_Olkoo_Payment_Gateway extends WC_Payment_Gateway impleme
             status_header(500);
             exit;
         }
+    }
+
+    protected function requires_webhook_authentication() {
+        return !empty($this->webhook_secret);
     }
 
     /**

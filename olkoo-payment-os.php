@@ -3,7 +3,7 @@
  * Plugin Name: Olkoo Payment OS
  * Plugin URI: https://okenlysolutions.com/olkoo-payment-os
  * Description: Extensible payment gateway plugin for WooCommerce supporting TaraMoney and other payment providers
- * Version: 1.3.0
+ * Version: 1.3.1
  * Author: Okenly Solutions
  * Author URI: https://okenlysolutions.com
  * License: GPL v2 or later
@@ -21,7 +21,7 @@
 defined('ABSPATH') || exit;
 
 // Define plugin constants
-define('OLKOO_PAYMENT_OS_VERSION', '1.3.0');
+define('OLKOO_PAYMENT_OS_VERSION', '1.3.1');
 define('OLKOO_PAYMENT_OS_PLUGIN_FILE', __FILE__);
 define('OLKOO_PAYMENT_OS_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('OLKOO_PAYMENT_OS_PLUGIN_URL', plugin_dir_url(__FILE__));
@@ -104,6 +104,7 @@ class Olkoo_Payment_OS {
 
         // Include required files
         $this->includes();
+        add_action(Olkoo_Gateway_TaraMoney::VERIFY_HOOK, array('Olkoo_Gateway_TaraMoney', 'run_verification_job'), 10, 3);
 
         // Initialize admin if in admin area
         if (is_admin()) {

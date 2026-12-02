@@ -5,6 +5,14 @@ All notable changes to Olkoo Payment OS will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-02
+
+### Fixed
+- WooCommerce TaraMoney sends separate success and retry returns and leaves missing or invalid payment links payable.
+- WooCommerce settlement verifies the merchant, checkout reference and exact XAF amount against TaraMoney before completing an order.
+- A per-order authenticated notification starts verification; background retries also cover a missed browser return or notification.
+- Existing WooCommerce links opened before upgrading must be reconciled against TaraMoney rather than trusted as new checkout attempts. PremiumPress flows are not changed.
+
 ## [1.3.0] - 2026-06-17
 
 ### Added
