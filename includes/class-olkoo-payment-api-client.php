@@ -128,6 +128,7 @@ class Olkoo_Payment_API_Client {
             ),
             'timeout' => $this->timeout,
             'sslverify' => true,
+            'redirection' => 0,
         );
 
         if (!empty($body)) {
@@ -199,7 +200,7 @@ class Olkoo_Payment_API_Client {
             $this->logger->debug('API Request', array(
                 'method' => $method,
                 'url' => $url,
-                'body' => $this->sanitize_log_data($body),
+                'fields' => is_array($body) ? array_keys($body) : array(),
             ));
         }
     }
@@ -214,7 +215,7 @@ class Olkoo_Payment_API_Client {
         if ($this->logger) {
             $this->logger->debug('API Response', array(
                 'status_code' => $status_code,
-                'body' => $this->sanitize_log_data($body),
+                'fields' => is_array($body) ? array_keys($body) : array(),
             ));
         }
     }
@@ -231,25 +232,4 @@ class Olkoo_Payment_API_Client {
         }
     }
 
-    /**
-     * Sanitize sensitive data before logging
-     *
-     * @param mixed $data Data to sanitize
-     * @return mixed Sanitized data
-     */
-    private function sanitize_log_data($data) {
-        if (!is_array($data)) {
-            return $data;
-        }
-
-        $sensitive_keys = array('apiKey', 'api_key', 'secret', 'password', 'token');
-
-        foreach ($sensitive_keys as $key) {
-            if (isset($data[$key])) {
-                $data[$key] = substr($data[$key], 0, 4) . '...';
-            }
-        }
-
-        return $data;
-    }
 }

@@ -27,6 +27,7 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
      * Payment Links endpoint
      */
     const ENDPOINT_PAYMENT_LINKS = 'paymentlinks';
+    const VERIFY_HOOK = 'olkoo_tara_verify_woocommerce';
 
     /**
      * Mobile Money endpoint (deprecated)
@@ -65,8 +66,6 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
         $this->business_id = $this->test_mode
             ? $this->get_option('test_business_id')
             : $this->get_option('business_id');
-
-        $this->webhook_secret = $this->get_option('webhook_secret');
 
         // Initialize API client
         $this->api_client = new Olkoo_Payment_API_Client(
@@ -119,13 +118,6 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
                 'default' => '',
                 'desc_tip' => true,
             ),
-            'webhook_secret' => array(
-                'title' => __('Webhook Secret', 'olkoo-payment-os'),
-                'type' => 'password',
-                'description' => __('Shared secret appended as a token query parameter to the webhook URL and verified on every notification. TaraMoney does not sign webhook payloads.', 'olkoo-payment-os'),
-                'default' => '',
-                'desc_tip' => true,
-            ),
             'payment_options_title' => array(
                 'title' => __('Payment Options', 'olkoo-payment-os'),
                 'type' => 'title',
@@ -141,7 +133,7 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
                 'title' => __('Webhook Configuration', 'olkoo-payment-os'),
                 'type' => 'title',
                 'description' => sprintf(
-                    __('Configure this webhook URL in your TaraMoney dashboard to receive payment notifications:%s%sThis URL handles both Mobile Money (collects) and Card payment webhooks automatically.', 'olkoo-payment-os'),
+                    __('WooCommerce sends an authenticated callback for each new TaraMoney checkout. This base URL is shown for diagnostics only:%s%s', 'olkoo-payment-os'),
                     '<br><code>' . $this->get_webhook_url() . '</code><br><br>',
                     ''
                 ),
@@ -183,7 +175,20 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
 
         // Process payment using Payment Links API
         // Note: Mobile Money is now deprecated and handled via collects/webhooks
-        return $this->process_order_link_payment($order);
+        $lock = $this->order_lock($order_id);
+        if (!$lock) {
+            wc_add_notice(__('Payment is being prepared. Please try again shortly.', 'olkoo-payment-os'), 'error');
+            return array('result' => 'failure');
+        }
+        try {
+            $order = wc_get_order($order_id);
+            if (!$order || $order->get_payment_method() !== $this->id || !$order->needs_payment()) {
+                return array('result' => 'failure');
+            }
+            return $this->process_order_link_payment($order);
+        } finally {
+            $this->release_order_lock($lock);
+        }
     }
 
     /**
@@ -197,19 +202,58 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
     private function process_order_link_payment($order) {
         $this->log_info('Creating TaraMoney payment link', array('order_id' => $order->get_id()));
 
+        $amount = $this->whole_xaf($order->get_total());
+        if ($amount === null || strtoupper($order->get_currency()) !== 'XAF') {
+            wc_add_notice(__('TaraMoney requires a whole-franc XAF order total.', 'olkoo-payment-os'), 'error');
+            return array('result' => 'failure');
+        }
+
+        $stored = $order->get_meta('_olkoo_tara_attempt', true);
+        $reference = is_array($stored) ? ($stored['reference'] ?? '') : '';
+        $attempt = $reference !== '' ? $this->current_attempt($order, $reference) : null;
+        if ($reference === '' && $order->get_meta('_taramoney_payment_type', true) === 'order_link') {
+            wc_add_notice(__('An earlier TaraMoney link exists for this order. Contact the store to verify payment before trying again.', 'olkoo-payment-os'), 'error');
+            return array('result' => 'failure');
+        }
+
+        if ($reference !== '' && !$attempt) {
+            wc_add_notice(__('This payment attempt needs review before it can be retried.', 'olkoo-payment-os'), 'error');
+            return array('result' => 'failure');
+        }
+        if (!$attempt) {
+            $reference = 'WC-' . wp_generate_uuid4();
+            $attempt = array(
+                'reference' => $reference, 'amount' => $amount, 'currency' => 'XAF',
+                'business' => (string) $this->business_id, 'test_mode' => (bool) $this->test_mode,
+            );
+            $order->update_meta_data('_olkoo_tara_attempt', $attempt);
+            $order->save_meta_data();
+        }
+
+        if (!$this->queue_verification($order->get_id(), $reference, 1, 60)) {
+            wc_add_notice(__('TaraMoney verification is unavailable. Please try again shortly.', 'olkoo-payment-os'), 'error');
+            return array('result' => 'failure');
+        }
+
+        $existing_link = $this->usable_checkout_link($attempt['checkout_url'] ?? null);
+        if ($existing_link !== null) {
+            return array('result' => 'success', 'redirect' => $existing_link);
+        }
+
         $product_name = $this->get_order_product_name($order);
         $product_description = $this->get_order_description($order);
 
         $request_data = array(
             'apiKey' => $this->api_key,
             'businessId' => $this->business_id,
-            'productId' => (string) $order->get_id(),
+            'productId' => $reference,
             'productName' => $product_name,
-            'productPrice' => (int) $order->get_total(),
+            'productPrice' => $amount,
             'productDescription' => $product_description,
             'productPictureUrl' => $this->get_order_product_image($order),
-            'returnUrl' => $this->get_return_url($order),
-            'webHookUrl' => $this->get_order_webhook_url($order),
+            'successUrl' => $this->get_return_url($order),
+            'errorUrl' => $order->get_checkout_payment_url(),
+            'webHookUrl' => $this->get_order_webhook_url($order, $reference),
         );
 
         // Use new paymentlinks endpoint
@@ -228,25 +272,38 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
             );
         }
 
-        $data = $response['data'];
+        $data = is_array($response['data'] ?? null) ? $response['data'] : array();
 
-        // Check if payment link was created successfully
-        // New API returns status: "success" (lowercase)
-        // Also maintain backwards compatibility with old response format
-        $is_success = (isset($data['status']) && strtolower($data['status']) === 'success') ||
-                      (isset($data['message']) && stripos($data['message'], 'successfully') !== false);
+        $status = $data['status'] ?? null;
+        $message = $data['message'] ?? null;
+        $is_success = is_string($status) ? strtolower($status) === 'success'
+            : is_string($message) && stripos($message, 'successfully') !== false;
 
         if (!$is_success) {
-            $error_message = isset($data['message']) ? $data['message'] : __('Failed to create payment link', 'olkoo-payment-os');
-            $this->log_error('Payment link creation failed', array('response' => $data));
-
-            wc_add_notice($error_message, 'error');
-
-            return array(
-                'result' => 'error',
-                'message' => $error_message,
-            );
+            $this->log_error('Payment link creation failed', array('order_id' => $order->get_id()));
+            wc_add_notice(__('Payment initialization failed. Please try again.', 'olkoo-payment-os'), 'error');
+            return array('result' => 'failure');
         }
+
+        // A provider success message is not sufficient without a usable checkout link.
+        $redirect_url = '';
+        foreach (array('generalLink', 'cardLink', 'dikaloLink', 'whatsappLink', 'telegramLink', 'smsLink') as $field) {
+            $link = $this->usable_checkout_link($data[$field] ?? null);
+            if ($link !== null) {
+                $redirect_url = $link;
+                break;
+            }
+        }
+
+        if ($redirect_url === '') {
+            $this->log_error('TaraMoney returned no usable checkout link', array('order_id' => $order->get_id()));
+            wc_add_notice(__('Could not open TaraMoney checkout. Please try again.', 'olkoo-payment-os'), 'error');
+
+            return array('result' => 'failure');
+        }
+
+        $attempt['checkout_url'] = $redirect_url;
+        $order->update_meta_data('_olkoo_tara_attempt', $attempt);
 
         // Save payment links to order meta
         $order->update_meta_data('_taramoney_general_link', $data['generalLink'] ?? '');
@@ -257,9 +314,6 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
         $order->update_meta_data('_taramoney_sms_link', $data['smsLink'] ?? '');
         $order->update_meta_data('_taramoney_payment_type', 'order_link');
         $order->save();
-
-        // Mark order as pending payment
-        $order->update_status('pending', __('Awaiting TaraMoney payment', 'olkoo-payment-os'));
 
         $this->log_info('Order link created successfully', array(
             'order_id' => $order->get_id(),
@@ -272,17 +326,6 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
                 'sms' => $data['smsLink'] ?? '',
             ))),
         ));
-
-        // Prefer the unified payment page (generalLink), then card, then channel-specific links
-        $link_candidates = array_filter(array(
-            $data['generalLink'] ?? '',
-            $data['cardLink'] ?? '',
-            $data['dikaloLink'] ?? '',
-            $data['whatsappLink'] ?? '',
-            $data['telegramLink'] ?? '',
-            $data['smsLink'] ?? '',
-        ));
-        $redirect_url = !empty($link_candidates) ? reset($link_candidates) : $this->get_return_url($order);
 
         return array(
             'result' => 'success',
@@ -314,288 +357,197 @@ class Olkoo_Gateway_TaraMoney extends Abstract_Olkoo_Payment_Gateway {
     }
 
     /**
-     * Process webhook
-     *
-     * Handles webhooks for both Collects (Mobile Money) and Card Payments.
-     *
-     * Collects Webhook Payload:
-     * - businessId, paymentId, amount, mobileOperator, customerName
-     * - collectionId, transactionCode, customerId, phoneNumber
-     * - creationDate, changeDate, type (DEPOSIT/TRANSFER), status (SUCCESS/FAILURE)
-     *
-     * Card Payment Webhook Payload:
-     * - businessId, status (SUCCESS/FAILURE), paymentId
-     * - collectionId, creationDate, changeDate
-     *
-     * @param array $data
-     * @return bool|WP_Error
+     * Browser returns cannot settle an order. Tara callbacks only wake a
+     * server-side status check for a locally bound checkout attempt.
      */
-    public function process_webhook($data) {
-        // Determine webhook type
-        $webhook_type = $this->detect_webhook_type($data);
-
-        $this->log_info('Processing webhook', array(
-            'type' => $webhook_type,
-            'data' => $data,
-        ));
-
-        // Extract payment information
-        $payment_id = $data['paymentId'] ?? '';
-        $status = $data['status'] ?? '';
-        $business_id = $data['businessId'] ?? '';
-
-        // Verify business ID
-        if ($business_id !== $this->business_id) {
-            return new WP_Error('invalid_business', 'Invalid business ID in webhook');
-        }
-
-        // Find order by payment ID or collection ID
-        $order_id = $this->find_order_by_payment_id($payment_id, $data);
-
-        if (!$order_id) {
-            return new WP_Error('order_not_found', 'Order not found for payment ID: ' . $payment_id);
-        }
-
-        $order = wc_get_order($order_id);
-
-        if (!$order) {
-            return new WP_Error('invalid_order', 'Invalid order ID: ' . $order_id);
-        }
-
-        // Process payment based on status
-        if ($status === 'SUCCESS') {
-            $this->process_successful_payment($order, $data, $webhook_type);
-        } else {
-            $this->process_failed_payment($order, $data, $webhook_type);
-        }
-
+    protected function requires_webhook_authentication() {
         return true;
     }
 
-    /**
-     * Build the webhook URL for a specific order
-     *
-     * TaraMoney does not sign webhook payloads, so the webhook secret is
-     * passed as a token query parameter and verified on receipt. The order ID
-     * is also appended because card payment webhooks do not include productId.
-     *
-     * @param WC_Order $order
-     * @return string
-     */
-    private function get_order_webhook_url($order) {
-        $args = array('order_id' => $order->get_id());
-
-        if (!empty($this->webhook_secret)) {
-            $args['token'] = $this->webhook_secret;
-        }
-
-        return add_query_arg($args, $this->get_webhook_url());
+    private function attempt_token($order_id, $reference) {
+        return hash_hmac('sha256', 'olkoo/tara/v1/' . $order_id . '/' . $reference, wp_salt('auth'));
     }
 
-    /**
-     * Validate webhook authenticity
-     *
-     * TaraMoney sends no signature header; the shared secret travels as a
-     * token query parameter on the webhook URL we registered.
-     *
-     * @param array $data
-     * @param string $signature
-     * @return bool
-     */
+    private function get_order_webhook_url($order, $reference) {
+        return add_query_arg(array(
+            'order_id' => $order->get_id(),
+            'token' => $this->attempt_token($order->get_id(), $reference),
+        ), Olkoo_Payment_Webhook_Handler::get_webhook_url($this->id));
+    }
+
+    private function webhook_order_id() {
+        $id = $_GET['order_id'] ?? '';
+        return is_string($id) && ctype_digit($id) ? (int) $id : 0;
+    }
+
     public function validate_webhook_signature($data, $signature) {
-        if (empty($this->webhook_secret)) {
+        $id = $this->webhook_order_id();
+        $token = $_GET['token'] ?? '';
+        $order = $id > 0 ? wc_get_order($id) : null;
+        $attempt = $order ? $order->get_meta('_olkoo_tara_attempt', true) : null;
+        return $order && $order->get_payment_method() === $this->id
+            && is_array($attempt) && !empty($attempt['reference']) && is_string($token)
+            && hash_equals($this->attempt_token($id, $attempt['reference']), $token);
+    }
+
+    public function process_webhook($data) {
+        if (!$this->validate_webhook_signature($data, '')) {
+            return new WP_Error('taramoney_authentication', 'Unverified TaraMoney notification.');
+        }
+        $order = wc_get_order($this->webhook_order_id());
+        if (!$order || !$order->needs_payment()) {
             return true;
         }
-
-        $token = isset($_GET['token']) ? sanitize_text_field(wp_unslash($_GET['token'])) : '';
-
-        return hash_equals($this->webhook_secret, $token);
+        $attempt = $order->get_meta('_olkoo_tara_attempt', true);
+        if (!$this->queue_verification($order->get_id(), $attempt['reference'], 0, 0)) {
+            return new WP_Error('taramoney_verification_queue', 'TaraMoney verification is temporarily unavailable.');
+        }
+        return true;
     }
 
-    /**
-     * Detect the type of webhook from payload
-     *
-     * @param array $data Webhook payload
-     * @return string 'collects' for mobile money, 'card' for card payments
-     */
-    private function detect_webhook_type($data) {
-        // Collects (mobile money) webhooks have mobileOperator and type fields
-        if (isset($data['mobileOperator']) || isset($data['type'])) {
-            return 'collects';
+    private function queue_verification($order_id, $reference, $step, $delay) {
+        if (!function_exists('as_schedule_single_action') || !function_exists('as_next_scheduled_action')) {
+            return false;
         }
-
-        // Card payment webhooks are simpler with just status and IDs
-        return 'card';
+        $args = array((int) $order_id, $reference, $step);
+        $group = 'olkoo-taramoney';
+        if (as_next_scheduled_action(self::VERIFY_HOOK, $args, $group) !== false) {
+            return true;
+        }
+        return as_schedule_single_action(time() + $delay, self::VERIFY_HOOK, $args, $group, true) > 0
+            || as_next_scheduled_action(self::VERIFY_HOOK, $args, $group) !== false;
     }
 
-    /**
-     * Find order by payment ID
-     *
-     * @param string $payment_id
-     * @param array $data Webhook data
-     * @return int|null Order ID or null if not found
-     */
-    private function find_order_by_payment_id($payment_id, $data) {
-        // Preferred: order ID passed back as a query parameter on the webhook URL
-        // (card webhooks carry no productId, so this is the only reliable mapping)
-        if (isset($_GET['order_id'])) {
-            $order_id = absint(wp_unslash($_GET['order_id']));
-            if ($order_id > 0 && wc_get_order($order_id)) {
-                return $order_id;
+    /** Keep scheduling independent of browser return and provider delivery. */
+    public static function run_verification_job($order_id, $reference, $step) {
+        $gateway = new self();
+        $state = $gateway->reconcile((int) $order_id, $reference);
+        $delays = array(60, 300, 900, 3600, 14400, 43200, 43200);
+        if ($state === 'retry' && isset($delays[$step])) {
+            if (!$gateway->queue_verification($order_id, $reference, $step + 1, $delays[$step])) {
+                $gateway->log_error('Unable to schedule TaraMoney verification retry', array('order_id' => $order_id));
+            }
+        } elseif ($state === 'retry') {
+            $gateway->log_error('TaraMoney verification needs manual reconciliation', array('order_id' => $order_id));
+        }
+    }
+
+    private function usable_checkout_link($value) {
+        $link = is_string($value) ? trim($value) : '';
+        $parts = $link !== '' && filter_var($link, FILTER_VALIDATE_URL) ? wp_parse_url($link) : false;
+        return $parts && strtolower($parts['scheme'] ?? '') === 'https' && !empty($parts['host'])
+            && !isset($parts['user']) && !isset($parts['pass']) ? $link : null;
+    }
+
+    private function current_attempt($order, $reference) {
+        if (!$order || $order->get_payment_method() !== $this->id || !$order->needs_payment() || $order->is_paid()) {
+            return null;
+        }
+        $attempt = $order->get_meta('_olkoo_tara_attempt', true);
+        if (!is_array($attempt) || ($attempt['reference'] ?? null) !== $reference
+            || ($attempt['business'] ?? null) !== (string) $this->business_id
+            || ($attempt['test_mode'] ?? null) !== (bool) $this->test_mode
+            || strtoupper($order->get_currency()) !== 'XAF'
+            || ($attempt['currency'] ?? null) !== 'XAF'
+            || $this->whole_xaf($order->get_total()) !== ($attempt['amount'] ?? null)) {
+            return null;
+        }
+        return $attempt;
+    }
+
+    private function whole_xaf($amount) {
+        if (!is_scalar($amount) || !preg_match('/^[0-9]{1,12}(?:\.0+)?$/D', (string) $amount)) {
+            return null;
+        }
+        $value = (int) $amount;
+        return $value > 0 ? $value : null;
+    }
+
+    private function reconcile($order_id, $reference) {
+        if (empty($this->api_key) || empty($this->business_id)) {
+            return 'retry';
+        }
+        $attempt = $this->current_attempt(wc_get_order($order_id), $reference);
+        if (!$attempt) {
+            return 'stop';
+        }
+        $response = $this->api_client->post('transactions/status', array(
+            'apiKey' => $this->api_key,
+            'businessId' => $this->business_id,
+            'productId' => $reference,
+        ));
+        $body = !is_wp_error($response) && is_array($response['data'] ?? null) ? $response['data'] : array();
+        $payment = is_string($body['payload'] ?? null) ? json_decode($body['payload'], true) : null;
+        if (is_array($payment)) {
+            if (($payment['productId'] ?? null) !== $reference
+                || ($payment['businessId'] ?? null) !== $attempt['business']
+                || (isset($payment['currency']) && strtoupper((string) $payment['currency']) !== 'XAF')) {
+                return 'retry';
+            }
+            if (strtoupper((string) ($body['status'] ?? '')) !== 'SUCCESS'
+                || strtoupper((string) ($payment['status'] ?? '')) !== 'SUCCESS'
+                || $this->whole_xaf($payment['amount'] ?? null) !== $attempt['amount']
+                || !is_string($payment['paymentId'] ?? null) || trim($payment['paymentId']) === '') {
+                return 'retry';
+            }
+            $payment_id = $payment['paymentId'];
+        } else {
+            $payment_id = $this->find_verified_paid_collection($reference, $attempt);
+            if ($payment_id === null) {
+                return 'retry';
             }
         }
 
-        // First try to find by collection ID (for mobile money)
-        if (isset($data['collectionId'])) {
-            $orders = wc_get_orders(array(
-                'meta_key' => '_taramoney_payment_id',
-                'meta_value' => $payment_id,
-                'limit' => 1,
-            ));
-
-            if (!empty($orders)) {
-                return $orders[0]->get_id();
-            }
+        // WooCommerce handles fulfillment/stock. Serialize this gateway's
+        // writers so overlapping jobs do not call payment_complete twice.
+        $lock = $this->order_lock($order_id);
+        if (!$lock) {
+            return 'retry';
         }
-
-        // Try to extract order ID from productId
-        if (isset($data['productId'])) {
-            $order_id = (int) $data['productId'];
-            if ($order_id > 0 && wc_get_order($order_id)) {
-                return $order_id;
+        try {
+            $order = wc_get_order($order_id);
+            if (!$this->current_attempt($order, $reference)) {
+                return 'stop';
             }
+            return $order->payment_complete($payment_id) ? 'stop' : 'retry';
+        } finally {
+            $this->release_order_lock($lock);
         }
+    }
 
+    private function find_verified_paid_collection($reference, $attempt) {
+        $response = $this->api_client->post('paid/transactionlist', array(
+            'apiKey' => $this->api_key, 'businessId' => $attempt['business'], 'start' => 0, 'size' => 100,
+        ));
+        $items = !is_wp_error($response) ? ($response['data']['transactionList'] ?? null) : null;
+        if (!is_array($items)) {
+            return null;
+        }
+        foreach ($items as $item) {
+            if (!is_array($item) || ($item['productId'] ?? null) !== $reference) {
+                continue;
+            }
+            if (strtoupper((string) ($item['collectionStatus'] ?? '')) !== 'PAID'
+                || (isset($item['businessId']) && $item['businessId'] !== $attempt['business'])
+                || (isset($item['currency']) && strtoupper((string) $item['currency']) !== 'XAF')
+                || $this->whole_xaf($item['dailyAmount'] ?? null) !== $attempt['amount']
+                || !is_string($item['identifier'] ?? null) || trim($item['identifier']) === '') {
+                return null;
+            }
+            return $item['identifier'];
+        }
         return null;
     }
 
-    /**
-     * Process successful payment
-     *
-     * @param WC_Order $order
-     * @param array $data
-     * @param string $webhook_type 'collects' or 'card'
-     */
-    private function process_successful_payment($order, $data, $webhook_type = 'collects') {
-        if ($order->has_status(array('processing', 'completed'))) {
-            $this->log_info('Order already processed', array('order_id' => $order->get_id()));
-            return;
-        }
-
-        $payment_id = $data['paymentId'] ?? '';
-        $transaction_code = $data['transactionCode'] ?? $payment_id;
-        $collection_id = $data['collectionId'] ?? '';
-
-        // Store webhook data as order meta
-        $order->update_meta_data('_taramoney_payment_id', $payment_id);
-        $order->update_meta_data('_taramoney_collection_id', $collection_id);
-        $order->update_meta_data('_taramoney_webhook_type', $webhook_type);
-        $order->update_meta_data('_taramoney_creation_date', $data['creationDate'] ?? '');
-        $order->update_meta_data('_taramoney_change_date', $data['changeDate'] ?? '');
-
-        // Build order note based on webhook type
-        if ($webhook_type === 'collects') {
-            // Store mobile money specific data
-            $mobile_operator = $data['mobileOperator'] ?? '';
-            $phone_number = $data['phoneNumber'] ?? '';
-            $amount = $data['amount'] ?? '';
-            $payment_type = $data['type'] ?? 'DEPOSIT';
-
-            $order->update_meta_data('_taramoney_mobile_operator', $mobile_operator);
-            $order->update_meta_data('_taramoney_phone_number', $phone_number);
-            $order->update_meta_data('_taramoney_amount', $amount);
-            $order->update_meta_data('_taramoney_payment_method', 'mobile_money');
-            $order->update_meta_data('_taramoney_transaction_type', $payment_type);
-
-            $order->add_order_note(
-                sprintf(
-                    __('TaraMoney mobile money payment completed.%sTransaction ID: %s%sOperator: %s%sPhone: %s%sAmount: %s FCFA%sType: %s', 'olkoo-payment-os'),
-                    "\n",
-                    $transaction_code,
-                    "\n",
-                    $mobile_operator,
-                    "\n",
-                    $phone_number,
-                    "\n",
-                    $amount,
-                    "\n",
-                    $payment_type
-                )
-            );
-        } else {
-            // Card payment
-            $order->update_meta_data('_taramoney_payment_method', 'card');
-
-            $order->add_order_note(
-                sprintf(
-                    __('TaraMoney card payment completed.%sPayment ID: %s%sCollection ID: %s', 'olkoo-payment-os'),
-                    "\n",
-                    $payment_id,
-                    "\n",
-                    $collection_id
-                )
-            );
-        }
-
-        $order->save();
-
-        $this->mark_order_as_processing($order, $transaction_code);
-
-        $this->log_info('Payment completed successfully', array(
-            'order_id' => $order->get_id(),
-            'transaction_id' => $transaction_code,
-            'webhook_type' => $webhook_type,
-        ));
+    private function order_lock($order_id) {
+        global $wpdb;
+        $key = 'olkoo_tara_' . substr(hash('sha256', DB_NAME . '/' . $wpdb->prefix . '/' . $order_id), 0, 48);
+        return '1' === (string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $key)) ? $key : null;
     }
 
-    /**
-     * Process failed payment
-     *
-     * @param WC_Order $order
-     * @param array $data
-     * @param string $webhook_type 'collects' or 'card'
-     */
-    private function process_failed_payment($order, $data, $webhook_type = 'collects') {
-        $status = $data['status'] ?? 'FAILURE';
-        $payment_id = $data['paymentId'] ?? '';
-
-        // Store failure data
-        $order->update_meta_data('_taramoney_payment_id', $payment_id);
-        $order->update_meta_data('_taramoney_webhook_type', $webhook_type);
-        $order->update_meta_data('_taramoney_failure_status', $status);
-
-        if ($webhook_type === 'collects') {
-            $mobile_operator = $data['mobileOperator'] ?? '';
-            $phone_number = $data['phoneNumber'] ?? '';
-
-            $message = sprintf(
-                __('TaraMoney mobile money payment failed.%sStatus: %s%sOperator: %s%sPhone: %s', 'olkoo-payment-os'),
-                "\n",
-                $status,
-                "\n",
-                $mobile_operator,
-                "\n",
-                $phone_number
-            );
-        } else {
-            $message = sprintf(
-                __('TaraMoney card payment failed.%sStatus: %s%sPayment ID: %s', 'olkoo-payment-os'),
-                "\n",
-                $status,
-                "\n",
-                $payment_id
-            );
-        }
-
-        $order->save();
-
-        $this->mark_order_as_failed($order, $message);
-
-        $this->log_error('Payment failed', array(
-            'order_id' => $order->get_id(),
-            'status' => $status,
-            'webhook_type' => $webhook_type,
-        ));
+    private function release_order_lock($key) {
+        global $wpdb;
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $key));
     }
 
     /**

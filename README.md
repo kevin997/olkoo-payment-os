@@ -2,7 +2,7 @@
 
 **Extensible WooCommerce payment gateway plugin supporting TaraMoney and other payment providers**
 
-[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](https://github.com/Okenly-Solutions/olkoo-payment-os)
+[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](https://github.com/Okenly-Solutions/olkoo-payment-os)
 [![WordPress](https://img.shields.io/badge/wordpress-5.8+-green.svg)](https://wordpress.org/)
 [![WooCommerce](https://img.shields.io/badge/woocommerce-5.0+-purple.svg)](https://woocommerce.com/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-red.svg)](LICENSE)
@@ -429,3 +429,7 @@ Developed by [Okenly Solutions](https://okenlysolutions.com)
 ---
 
 **Made with ❤️ by Okenly Solutions**
+
+### Upgrading WooCommerce TaraMoney
+
+Use XAF prices in whole francs. New checkout attempts send an order-specific authenticated callback automatically; no shared webhook secret is required for new WooCommerce checkouts. Keep Action Scheduler running. Verify and reconcile pre-upgrade pending payments in the merchant dashboard before reissuing old links. The hosted browser return and a provider notification alone cannot mark an order paid. This change does not apply to the separate PremiumPress integration.

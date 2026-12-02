@@ -74,7 +74,6 @@ Ensure WooCommerce is installed and activated:
 3. Copy your:
    - API Key
    - Business ID
-   - Webhook Secret
 
 #### Enter Production Credentials
 
@@ -85,7 +84,7 @@ In the TaraMoney settings page:
 3. **Description**: Customize the payment method description
 4. **Live API Key**: Paste your production API key
 5. **Live Business ID**: Paste your production business ID
-6. **Webhook Secret**: Paste your webhook secret
+6. **WooCommerce webhooks**: New checkout links include a signed callback automatically. Leave Action Scheduler enabled.
 
 #### Configure Test Mode (Optional)
 

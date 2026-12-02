@@ -14,7 +14,6 @@ Upload `olkoo-payment-os` folder to `/wp-content/plugins/` and activate in WordP
 2. Get your:
    - API Key
    - Business ID
-   - Webhook Secret
 
 ### Step 3: Configure Gateway
 
